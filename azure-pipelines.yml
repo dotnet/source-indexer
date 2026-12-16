@@ -3,6 +3,10 @@ parameters:
   displayName: Build index and deploy website
   type: boolean
   default: true
+- name: publishToDncengFeeds
+  displayName: Also publish packages to the dnceng-feeds dotnet-tools feed
+  type: boolean
+  default: true
 
 schedules:
 - cron: 0 10 * * *
@@ -281,3 +285,45 @@ extends:
             CleanTargetFolder: false
           continueOnError: true
           condition: succeededOrFailed()
+
+        # Dual-publish packages to the dnceng-feeds org. The existing dnceng/public dotnet-tools push
+        # (templateContext.outputs above) is unchanged. The Build Service identity cannot push to
+        # dnceng-feeds, so this authenticates as the maestro-build-promotion managed identity.
+        - ${{ if and(parameters.publishToDncengFeeds, ne(variables['System.TeamProject'], 'public'), notin(variables['Build.Reason'], 'PullRequest')) }}:
+          - task: AzureCLI@2
+            displayName: 🟣Push packages to dnceng-feeds dotnet-tools
+            condition: succeeded()
+            inputs:
+              azureSubscription: maestro-build-promotion
+              scriptType: pscore
+              scriptLocation: inlineScript
+              inlineScript: |
+                $ErrorActionPreference = 'Stop'
+                $feed = 'https://pkgs.dev.azure.com/dnceng-feeds/public/_packaging/dotnet-tools/nuget/v3/index.json'
+                $token = az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798 --query accessToken -o tsv
+                if ($LASTEXITCODE -ne 0 -or -not $token) { throw 'Failed to acquire an Azure DevOps access token.' }
+                Write-Host "##vso[task.setvariable variable=DncengFeedsToken;issecret=true]$token"
+                $config = Join-Path '$(Agent.TempDirectory)' 'dnceng-feeds.nuget.config'
+                @"
+                <?xml version="1.0" encoding="utf-8"?>
+                <configuration>
+                  <packageSources>
+                    <clear />
+                    <add key="dnceng-feeds-dotnet-tools" value="$feed" />
+                  </packageSources>
+                  <packageSourceCredentials>
+                    <dnceng-feeds-dotnet-tools>
+                      <add key="Username" value="az" />
+                      <add key="ClearTextPassword" value="$token" />
+                    </dnceng-feeds-dotnet-tools>
+                  </packageSourceCredentials>
+                </configuration>
+                "@ | Set-Content -Path $config -Encoding utf8
+                try {
+                  Get-ChildItem '$(Build.ArtifactStagingDirectory)/packages/*.nupkg' | ForEach-Object {
+                    dotnet nuget push $_.FullName --source dnceng-feeds-dotnet-tools --api-key az --skip-duplicate --configfile $config
+                    if ($LASTEXITCODE -ne 0) { throw "Failed to push $($_.Name)" }
+                  }
+                } finally {
+                  Remove-Item $config -Force -ErrorAction SilentlyContinue
+                }
