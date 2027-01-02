@@ -97,7 +97,8 @@ namespace UploadIndexStage1
 
             Console.WriteLine($"Uploading folder {sourceFolder} to blob {new UriBuilder(newBlobClient.Uri) {Fragment = "", Query = ""}.Uri.AbsoluteUri}");
 
-            await using (var outputFileStream = new MemoryStream())
+            // Create the archive on disk. It can be larger than 2 GB, which is the limit of a MemoryStream.
+            await using (var outputFileStream = new FileStream(Path.GetTempFileName(), FileMode.Open, FileAccess.ReadWrite, FileShare.None, 81920, FileOptions.DeleteOnClose))
             {
                 await using (var gzoStream = new GZipOutputStream(outputFileStream){ IsStreamOwner = false })
                 using (var tarArchive = TarArchive.CreateOutputTarArchive(gzoStream, Encoding.UTF8))
